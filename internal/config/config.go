@@ -62,15 +62,19 @@ type APIConfig struct {
 
 // MaintenanceConfig holds thresholds used by database health checks.
 type MaintenanceConfig struct {
-	BloatThreshold              float64         `json:"bloat_threshold" validate:"gte=0,lte=100"`
-	DeadTupleThreshold          int64           `json:"dead_tuple_threshold" validate:"gte=0"`
-	MinRowsForRecommendation    int64           `json:"min_rows_for_recommendation" validate:"gte=0"`
-	ToastSizeWarningBytes       int64           `json:"toast_size_warning_bytes" validate:"gte=0"`
-	StaleStatsThresholdPct      int             `json:"stale_stats_threshold_pct" validate:"gte=0,lte=100"`
-	SeqScanRatioThreshold       float64         `json:"seq_scan_ratio_threshold" validate:"gte=0"`
-	ConnectionUsageThresholdPct int             `json:"connection_usage_threshold_pct" validate:"gte=0,lte=100"`
-	LongQueryThresholdSeconds   int             `json:"long_query_threshold_seconds" validate:"gte=0"`
-	ExposeLongRunningQueryText  bool            `json:"expose_long_running_query_text"`
+	BloatThreshold              float64 `json:"bloat_threshold" validate:"gte=0,lte=100"`
+	MinRowsForRecommendation    int64   `json:"min_rows_for_recommendation" validate:"gte=0"`
+	ToastSizeWarningBytes       int64   `json:"toast_size_warning_bytes" validate:"gte=0"`
+	StaleStatsThresholdPct      int     `json:"stale_stats_threshold_pct" validate:"gte=0,lte=100"`
+	SeqScanRatioThreshold       float64 `json:"seq_scan_ratio_threshold" validate:"gte=0"`
+	ConnectionUsageThresholdPct int     `json:"connection_usage_threshold_pct" validate:"gte=0,lte=100"`
+	LongQueryThresholdSeconds   int     `json:"long_query_threshold_seconds" validate:"gte=0"`
+	ExposeLongRunningQueryText  bool    `json:"expose_long_running_query_text"`
+	// KnownLongTransactionApps lists application names whose sessions hold a
+	// transaction open by design. Their sessions stay in the report but raise
+	// no recommendation or alert until KnownLongTransactionMaxDays have passed.
+	KnownLongTransactionApps    []string        `json:"known_long_transaction_apps"`
+	KnownLongTransactionMaxDays int             `json:"known_long_transaction_max_days" validate:"gte=0"`
 	Scheduler                   SchedulerConfig `json:"scheduler"`
 }
 
@@ -265,13 +269,13 @@ const (
 	DefaultRateLimitRequests           = 120
 	DefaultRateLimitWindowSeconds      = 60
 	DefaultBloatThreshold              = 10.0
-	DefaultDeadTupleThreshold          = 10000
 	DefaultMinRowsForRecommendation    = 1000
 	DefaultToastSizeWarningBytes       = 500 * 1024 * 1024
 	DefaultStaleStatsThresholdPct      = 10
 	DefaultSeqScanRatioThreshold       = 10.0
 	DefaultConnectionUsageThresholdPct = 80
 	DefaultLongQueryThresholdSeconds   = 10
+	DefaultKnownLongTransactionMaxDays = 60
 	DefaultBackupRetentionDays         = 30
 	DefaultBackupMaxBackups            = 10
 	DefaultBackupCompression           = 9
@@ -349,11 +353,6 @@ func (c *MaintenanceConfig) GetBloatThreshold() float64 {
 	return cmp.Or(c.BloatThreshold, DefaultBloatThreshold)
 }
 
-// GetDeadTupleThreshold returns the dead tuple count that triggers vacuum recommendations.
-func (c *MaintenanceConfig) GetDeadTupleThreshold() int64 {
-	return cmp.Or(c.DeadTupleThreshold, DefaultDeadTupleThreshold)
-}
-
 // GetMinRowsForRecommendation returns the minimum row count for maintenance recommendations.
 func (c *MaintenanceConfig) GetMinRowsForRecommendation() int64 {
 	return cmp.Or(c.MinRowsForRecommendation, DefaultMinRowsForRecommendation)
@@ -382,6 +381,12 @@ func (c *MaintenanceConfig) GetConnectionUsageThreshold() int {
 // GetLongQueryThresholdSeconds returns the duration in seconds after which a query is considered long-running.
 func (c *MaintenanceConfig) GetLongQueryThresholdSeconds() int {
 	return cmp.Or(c.LongQueryThresholdSeconds, DefaultLongQueryThresholdSeconds)
+}
+
+// GetKnownLongTransactionMaxAge returns how long a session of a known application
+// may keep its transaction open before it counts as a problem again.
+func (c *MaintenanceConfig) GetKnownLongTransactionMaxAge() time.Duration {
+	return time.Duration(cmp.Or(c.KnownLongTransactionMaxDays, DefaultKnownLongTransactionMaxDays)) * 24 * time.Hour
 }
 
 // GetPath returns the backup directory or its default.
