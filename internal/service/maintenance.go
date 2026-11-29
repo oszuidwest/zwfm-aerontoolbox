@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/oszuidwest/zwfm-aerontoolbox/internal/config"
@@ -152,16 +153,20 @@ func (s *MaintenanceService) CheckHealthAndAlert(ctx context.Context) {
 		return
 	}
 
-	result := &notify.HealthAlertResult{
+	s.notify.NotifyHealthAlert(s.healthAlertResult(health))
+}
+
+// healthAlertResult builds the alert input from health. Sessions of known
+// applications stay out of it, so they alone do not keep the alert active.
+func (s *MaintenanceService) healthAlertResult(health *DatabaseHealth) *notify.HealthAlertResult {
+	return &notify.HealthAlertResult{
 		Recommendations:    health.Recommendations,
 		ActiveConnections:  health.ActiveConnections,
 		MaxConnections:     health.MaxConnections,
 		ConnectionUsagePct: health.ConnectionUsagePct,
-		LongRunningQueries: health.LongRunningQueries,
+		LongRunningQueries: s.alertingQueries(health.LongRunningQueries, health.CheckedAt),
 		CheckedAt:          health.CheckedAt,
 	}
-
-	s.notify.NotifyHealthAlert(result)
 }
 
 // getTableHealth retrieves maintenance statistics for all user tables in schema.
@@ -207,7 +212,7 @@ func convertTableRow(row *database.TableStatsRow, cfg *config.MaintenanceConfig)
 		table.DeadTuplePct = float64(row.DeadTuples) / float64(total) * 100
 	}
 
-	table.NeedsVacuum = exceedsBloat(&table, cfg) || exceedsDeadTuples(&table, cfg)
+	table.NeedsVacuum = exceedsBloat(&table, cfg)
 	table.NeedsAnalyze = neverAnalyzed(&table, cfg) || hasStaleStats(&table, cfg)
 
 	return table
@@ -224,11 +229,6 @@ func neverAnalyzed(t *TableHealth, cfg *config.MaintenanceConfig) bool {
 	return t.LastAnalyze == nil && t.LastAutoanalyze == nil && t.RowCount > cfg.GetMinRowsForRecommendation()
 }
 
-// exceedsDeadTuples reports whether the absolute dead-tuple count crosses its threshold.
-func exceedsDeadTuples(t *TableHealth, cfg *config.MaintenanceConfig) bool {
-	return t.DeadTuples > cfg.GetDeadTupleThreshold()
-}
-
 // hasStaleStats reports whether modifications since the last ANALYZE exceed the
 // configured percentage of the row count on a table above the minimum row count.
 func hasStaleStats(t *TableHealth, cfg *config.MaintenanceConfig) bool {
@@ -238,11 +238,12 @@ func hasStaleStats(t *TableHealth, cfg *config.MaintenanceConfig) bool {
 // generateRecommendations returns operator actions for the health report.
 func (s *MaintenanceService) generateRecommendations(health *DatabaseHealth) []string {
 	var recs []string
+	queries := s.alertingQueries(health.LongRunningQueries, health.CheckedAt)
 
 	// The session holding back the xmin horizon the most goes first, and the
 	// per-table VACUUM advice points at it instead of suggesting a VACUUM.
 	vacuumAdvice := "VACUUM recommended"
-	holder := xminHolder(health.LongRunningQueries)
+	holder := xminHolder(queries)
 	if holder != nil {
 		vacuumAdvice = fmt.Sprintf("VACUUM may be blocked by PID %d", holder.PID)
 		recs = append(recs, fmt.Sprintf(
@@ -269,7 +270,7 @@ func (s *MaintenanceService) generateRecommendations(health *DatabaseHealth) []s
 			health.FrozenXIDAge, health.FreezeMaxAge))
 	}
 
-	for _, q := range health.LongRunningQueries {
+	for _, q := range queries {
 		if holder != nil && q.PID == holder.PID {
 			continue
 		}
@@ -277,6 +278,17 @@ func (s *MaintenanceService) generateRecommendations(health *DatabaseHealth) []s
 	}
 
 	return recs
+}
+
+// alertingQueries returns the long-running sessions that count as a problem at
+// now: all of them except sessions of a known application that are younger than
+// the configured limit.
+func (s *MaintenanceService) alertingQueries(queries []types.LongRunningQuery, now time.Time) []types.LongRunningQuery {
+	cfg := &s.config.Maintenance
+	maxAge := cfg.GetKnownLongTransactionMaxAge()
+	return slices.DeleteFunc(slices.Clone(queries), func(q types.LongRunningQuery) bool {
+		return slices.Contains(cfg.KnownLongTransactionApps, q.ApplicationName) && now.Sub(q.StartedAt) < maxAge
+	})
 }
 
 // xminHolder returns the session that holds back the xmin horizon the most, or nil.
@@ -296,14 +308,6 @@ func (s *MaintenanceService) checkTableHealth(t *TableHealth, recs []string, vac
 
 	if exceedsBloat(t, &cfg) {
 		recs = append(recs, fmt.Sprintf("Table '%s' has %.1f%% dead tuples - %s", t.Name, t.DeadTuplePct, vacuumAdvice))
-	}
-
-	if exceedsDeadTuples(t, &cfg) {
-		recs = append(recs, fmt.Sprintf("Table '%s' has %d dead tuples - %s", t.Name, t.DeadTuples, vacuumAdvice))
-	}
-
-	if t.LastVacuum == nil && t.LastAutovacuum == nil && t.RowCount > minRows {
-		recs = append(recs, fmt.Sprintf("Table '%s' has never been vacuumed", t.Name))
 	}
 
 	if neverAnalyzed(t, &cfg) {

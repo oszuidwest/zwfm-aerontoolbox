@@ -2,6 +2,7 @@ package service
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 // leave DeadTuplePct at 0 and potentially miss the NeedsVacuum signal.
 //
 // defaultCfg uses zero-value fields so getter methods return their built-in defaults:
-// BloatThreshold=10.0, DeadTupleThreshold=10000, StaleStatsThresholdPct=10,
+// BloatThreshold=10.0, StaleStatsThresholdPct=10,
 // MinRowsForRecommendation=1000.
 func TestConvertTableRow(t *testing.T) {
 	defaultCfg := &config.MaintenanceConfig{}
@@ -37,7 +38,7 @@ func TestConvertTableRow(t *testing.T) {
 			// LiveTuples=0, DeadTuples=50: the guard must use total (live+dead) not
 			// just live, otherwise DeadTuplePct stays 0 even though all tuples are
 			// dead. NeedsVacuum stays false: no live rows is below
-			// MinRowsForRecommendation and 50 is below DeadTupleThreshold.
+			// MinRowsForRecommendation.
 			name:    "all dead no live",
 			row:     &database.TableStatsRow{TableName: "t", LiveTuples: 0, DeadTuples: 50},
 			wantPct: 100.0,
@@ -62,12 +63,11 @@ func TestConvertTableRow(t *testing.T) {
 			wantAnalyze: true,
 		},
 		{
-			// live=10_000_000, dead=15_000 -> pct ~ 0.15% (below 10% threshold)
-			// but dead count 15_000 > DeadTupleThreshold(10_000).
-			name:        "needs vacuum by absolute count",
+			// live=10_000_000, dead=15_000 -> pct ~ 0.15%. A dead count alone is
+			// no reason to vacuum a big table: only the percentage counts.
+			name:        "no vacuum for a high absolute count",
 			row:         &database.TableStatsRow{TableName: "t", LiveTuples: 10_000_000, DeadTuples: 15_000},
 			wantPct:     float64(15_000) / float64(10_015_000) * 100,
-			wantVacuum:  true,
 			wantAnalyze: true,
 		},
 		{
@@ -141,7 +141,6 @@ func TestGenerateRecommendationsPointsAtXminHolder(t *testing.T) {
 		`VACUUM may be blocked: PID 42 (application "DBmod", user aeron, idle in transaction since 2026-09-26 12:36:00) ` +
 			"holds back the xmin horizon (xmin age 900) - dead rows newer than its snapshot cannot be removed until it ends",
 		"Table 'track' has 80.0% dead tuples - VACUUM may be blocked by PID 42",
-		"Table 'track' has 20000 dead tuples - VACUUM may be blocked by PID 42",
 		"Long-running query detected (PID 7, running for 00:01:00)",
 		"Long-running query detected (PID 50, running for 00:00:30)",
 		"Long-running query detected (PID 60, running for 00:00:10)",
@@ -168,17 +167,16 @@ func TestCheckTableHealthSkipsRatioChecksOnSmallTables(t *testing.T) {
 		t.Fatalf("1000 rows: recommendations = %q, needs vacuum %v, needs analyze %v, want none", got, table.NeedsVacuum, table.NeedsAnalyze)
 	}
 
-	// The absolute dead tuple check has no minimum row count.
-	row.DeadTuples = 10001
+	// A small table with many dead rows (Aeron's heartbeat table) needs no advice.
+	row.DeadTuples = 50_000
 	table = convertTableRow(&row, &svc.config.Maintenance)
-	want := []string{"Table 'computer' has 10001 dead tuples - VACUUM recommended"}
-	if got := svc.checkTableHealth(&table, nil, "VACUUM recommended"); !slices.Equal(got, want) || !table.NeedsVacuum {
-		t.Fatalf("10001 dead tuples: recommendations = %q, needs vacuum %v, want %q and the flag", got, table.NeedsVacuum, want)
+	if got := svc.checkTableHealth(&table, nil, "VACUUM recommended"); len(got) != 0 || table.NeedsVacuum {
+		t.Fatalf("50000 dead tuples on 1000 rows: recommendations = %q, needs vacuum %v, want none", got, table.NeedsVacuum)
 	}
 
 	row.LiveTuples, row.DeadTuples = 1001, 1001
 	table = convertTableRow(&row, &svc.config.Maintenance)
-	want = []string{
+	want := []string{
 		"Table 'computer' has 50.0% dead tuples - VACUUM recommended",
 		"Table 'computer' has never been analyzed - ANALYZE recommended",
 		"Table 'computer' has 500 modifications since last ANALYZE - statistics stale",
@@ -202,5 +200,62 @@ func TestGenerateRecommendationsWarnsAboveFreezeMaxAge(t *testing.T) {
 		"check that anti-wraparound autovacuum is making progress and that no session holds back VACUUM"}
 	if got := svc.generateRecommendations(health); !slices.Equal(got, want) {
 		t.Fatalf("recommendations above freeze max age = %q, want %q", got, want)
+	}
+}
+
+func TestCheckTableHealthIgnoresNeverVacuumed(t *testing.T) {
+	svc := &MaintenanceService{config: &config.Config{}}
+	now := time.Now()
+	// A big table without vacuum timestamps but without dead rows needs no VACUUM.
+	table := TableHealth{Name: "task", RowCount: 50_000, LastAutoanalyze: &now}
+	if got := svc.checkTableHealth(&table, nil, "VACUUM recommended"); len(got) != 0 {
+		t.Fatalf("never vacuumed: recommendations = %q, want none", got)
+	}
+}
+
+func TestKnownLongTransactionsRaiseNoAlertUntilMaxAge(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Maintenance.KnownLongTransactionApps = []string{"Aeron DBAutomation DBmod"}
+	cfg.Maintenance.KnownLongTransactionMaxDays = 10
+	svc := &MaintenanceService{config: cfg}
+
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.Local)
+	known := types.LongRunningQuery{
+		PID: 10772, Duration: "15:05:19", State: "idle in transaction",
+		ApplicationName: "Aeron DBAutomation DBmod", StartedAt: now.Add(-15 * time.Hour), XminAge: 35_000,
+	}
+	other := types.LongRunningQuery{PID: 7, Duration: "00:01:00", State: "active", ApplicationName: "Aeron Editor DBmod"}
+	health := &DatabaseHealth{CheckedAt: now, LongRunningQueries: []types.LongRunningQuery{known, other}}
+
+	want := []string{"Long-running query detected (PID 7, running for 00:01:00)"}
+	if got := svc.generateRecommendations(health); !slices.Equal(got, want) {
+		t.Fatalf("young known session: recommendations = %q, want %q", got, want)
+	}
+	if got := svc.alertingQueries(health.LongRunningQueries, now); len(got) != 1 || got[0].PID != 7 {
+		t.Fatalf("young known session: alerting queries = %+v, want only PID 7", got)
+	}
+	health.LongRunningQueries = health.LongRunningQueries[:1]
+	health.Recommendations = svc.generateRecommendations(health)
+	if r := svc.healthAlertResult(health); r.HasIssues() {
+		t.Fatalf("only a young known session: alert result = %+v, want no issues", r)
+	}
+	health.LongRunningQueries = []types.LongRunningQuery{known, other}
+
+	// One second short of the limit it is still expected; at the limit it counts again.
+	health.LongRunningQueries[0].StartedAt = now.Add(-10*24*time.Hour + time.Second)
+	if got := svc.alertingQueries(health.LongRunningQueries, now); len(got) != 1 {
+		t.Fatalf("just below max age: alerting queries = %+v, want only PID 7", got)
+	}
+	health.LongRunningQueries[0].StartedAt = now.Add(-10 * 24 * time.Hour)
+	got := svc.generateRecommendations(health)
+	if len(got) != 2 || !strings.HasPrefix(got[0], "VACUUM may be blocked: PID 10772") {
+		t.Fatalf("known session at max age: recommendations = %q, want the PID 10772 warning first", got)
+	}
+
+	// Other applications are never skipped, and a default config skips nothing.
+	svc.config = &config.Config{}
+	health.LongRunningQueries[0].StartedAt = now.Add(-time.Hour)
+	if got := svc.alertingQueries(health.LongRunningQueries, now); len(got) != 2 {
+		t.Fatalf("no known apps configured: alerting queries = %+v, want both", got)
 	}
 }

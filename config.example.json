@@ -34,7 +34,6 @@
   },
   "maintenance": {
     "bloat_threshold": 10.0,
-    "dead_tuple_threshold": 10000,
     "min_rows_for_recommendation": 1000,
     "toast_size_warning_bytes": 524288000,
     "stale_stats_threshold_pct": 10,
@@ -42,6 +41,8 @@
     "connection_usage_threshold_pct": 80,
     "long_query_threshold_seconds": 10,
     "expose_long_running_query_text": false,
+    "known_long_transaction_apps": [],
+    "known_long_transaction_max_days": 60,
     "scheduler": {
       "enabled": false,
       "schedule": "0 4 * * 0"
