@@ -358,9 +358,13 @@ func TestMatch_Outcomes(t *testing.T) {
 }
 
 func TestMatch_StatTimeoutUsesSingleFlight(t *testing.T) {
-	started, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
-	statStarted := make(chan time.Time, 1)
-	go func() { <-started; statStarted <- time.Now() }()
+	_, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
+	var statStart atomic.Int64
+	blocked := mediaRootStat
+	mediaRootStat = func(root *os.Root, name string) (os.FileInfo, error) {
+		statStart.CompareAndSwap(0, time.Now().UnixNano())
+		return blocked(root, name)
+	}
 
 	const timeout = 100 * time.Millisecond
 	m := buildTestMatcher(t, map[string]string{"O:": t.TempDir()}, nil, true,
@@ -379,7 +383,8 @@ func TestMatch_StatTimeoutUsesSingleFlight(t *testing.T) {
 	}
 	// The joiner only gets what is left of the budget that began when the stat
 	// started; a restarted budget would make it wait one full timeout again.
-	if left := timeout - start.Sub(<-statStarted); elapsed > left+20*time.Millisecond {
+	left := max(0, timeout-start.Sub(time.Unix(0, statStart.Load())))
+	if elapsed > left+20*time.Millisecond {
 		t.Fatalf("second match took %v, want at most the %v left of the shared budget", elapsed, left)
 	}
 	if got := starts.Load(); got != 1 {
