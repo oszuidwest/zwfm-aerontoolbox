@@ -222,7 +222,6 @@ func (s *FileMonitorService) processAlertStates(
 		// it a midnight refresh would mail "[OK] recovered" for an alert the
 		// operator never received.
 		if !s.windows[check.Path].Active(now) {
-			results[i].InAlert = false
 			continue
 		}
 
