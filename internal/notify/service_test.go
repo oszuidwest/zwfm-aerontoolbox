@@ -97,12 +97,10 @@ func TestSendAsync_DroppedOnClose(t *testing.T) {
 	svc.sendAsync("test subject", "test body")
 
 	lastErr, lastErrAt := svc.LastError()
-	if lastErr == "" {
-		t.Error("LastError is empty, want non-empty (dropped notification must be tracked)")
-	}
 	if lastErrAt == nil {
 		t.Error("LastErrorAt is nil, want non-nil")
 	}
+	// A dropped notification must be tracked with its reason.
 	const wantErr = "notification dropped: service is closed"
 	if lastErr != wantErr {
 		t.Errorf("LastError = %q, want %q", lastErr, wantErr)

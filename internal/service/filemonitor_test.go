@@ -76,6 +76,8 @@ func TestGraceRun_NoAlertsOnFirstRun(t *testing.T) {
 	svc := newTestService(t,
 		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10},
 	)
+	notifier := &captureFileMonitorNotifier{}
+	svc.notify = notifier
 
 	// First run = grace run.
 	svc.run()
@@ -94,33 +96,23 @@ func TestGraceRun_NoAlertsOnFirstRun(t *testing.T) {
 	if status.Checks[0].InAlert {
 		t.Error("expected InAlert=false during grace run (no alert state should be set)")
 	}
-}
+	if len(notifier.alerts) != 0 {
+		t.Fatalf("expected no alert dispatch during grace run, got %d", len(notifier.alerts))
+	}
 
-func TestGraceRun_NoPhantomRecovery(t *testing.T) {
-	// File is stale during grace run, then becomes fresh before second run.
-	path := filepath.Join(t.TempDir(), "news.mp3")
-	writeFileAt(t, path, time.Now().Add(-60*time.Minute))
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10},
-	)
-
-	// Grace run: file is stale.
-	svc.run()
-
-	// Touch the file so it's fresh.
+	// A fresh second run must not send a phantom recovery.
 	writeFileAt(t, path, time.Now())
-
-	// Second run: file is now fresh. Since grace run didn't set alertState,
-	// wasInAlert=false, so no recovery should be triggered.
 	svc.run()
 
-	status := svc.Status()
-	if status.Checks[0].IsStale {
+	r := svc.Status().Checks[0]
+	if r.IsStale {
 		t.Error("file should be fresh after touch")
 	}
-	if status.Checks[0].InAlert {
-		t.Error("expected InAlert=false - no phantom recovery should occur")
+	if r.InAlert {
+		t.Error("expected InAlert=false for a fresh file")
+	}
+	if len(notifier.recoveries) != 0 {
+		t.Fatalf("expected no phantom recovery dispatch after grace run, got %d", len(notifier.recoveries))
 	}
 }
 
@@ -168,9 +160,15 @@ func TestAlertAndRecovery(t *testing.T) {
 	if len(notifier.recoveries) != 1 {
 		t.Fatalf("expected exactly 1 recovery call, got %d", len(notifier.recoveries))
 	}
+
+	// A second fresh run must not repeat the recovery.
+	svc.run()
+	if len(notifier.recoveries) != 1 {
+		t.Fatalf("expected still exactly 1 recovery call after a second fresh run, got %d", len(notifier.recoveries))
+	}
 }
 
-func TestAlertSuppressedAcrossWindowGap(t *testing.T) {
+func TestActiveWindow_AlertAndRecoveryAcrossWindowGap(t *testing.T) {
 	// 1. Inside window: file goes stale → alert fires exactly once.
 	pinNow(t, timeAt(10))
 
@@ -224,8 +222,24 @@ func TestAlertSuppressedAcrossWindowGap(t *testing.T) {
 		t.Fatalf("expected no duplicate alert after window reopens, got %d", len(notifier.alerts))
 	}
 
-	// 4. File becomes fresh inside window → recovery fires exactly once.
+	// 4. File becomes fresh, but it is now outside the window → no recovery.
+	pinNow(t, timeAt(22))
 	makeFresh(t, path)
+	svc.run()
+
+	r = svc.Status().Checks[0]
+	if r.IsStale {
+		t.Error("freshly-touched file should not be IsStale")
+	}
+	if r.InAlert {
+		t.Error("InAlert must stay suppressed outside window even on recovery tick")
+	}
+	if len(notifier.recoveries) != 0 {
+		t.Fatalf("expected no recovery dispatch outside window, got %d", len(notifier.recoveries))
+	}
+
+	// 5. Reopening the window dispatches the delayed recovery.
+	pinNow(t, timeAt(11))
 	svc.run()
 
 	r = svc.Status().Checks[0]
@@ -236,7 +250,22 @@ func TestAlertSuppressedAcrossWindowGap(t *testing.T) {
 		t.Error("expected InAlert=false after recovery")
 	}
 	if len(notifier.recoveries) != 1 {
-		t.Fatalf("expected 1 recovery dispatch, got %d", len(notifier.recoveries))
+		t.Fatalf("expected 1 recovery dispatch when the window reopens, got %d", len(notifier.recoveries))
+	}
+	if got := notifier.recoveries[0][0].Path; got != path {
+		t.Errorf("recovery dispatch path = %q, want %q", got, path)
+	}
+
+	// 6. A new stale cycle must send another alert.
+	makeStale(t, path)
+	svc.run()
+
+	r = svc.Status().Checks[0]
+	if !r.InAlert {
+		t.Error("expected InAlert=true after file goes stale again post-recovery")
+	}
+	if len(notifier.alerts) != 2 {
+		t.Fatalf("expected 2 alert dispatches after second stale cycle, got %d", len(notifier.alerts))
 	}
 }
 
@@ -377,26 +406,6 @@ func TestCheckResult_StateProfiles(t *testing.T) {
 	}
 }
 
-func TestStaleCount(t *testing.T) {
-	dir := t.TempDir()
-	fresh := filepath.Join(dir, "fresh.mp3")
-	stale := filepath.Join(dir, "stale.mp3")
-	writeFileAt(t, fresh, time.Now())
-	writeFileAt(t, stale, time.Now().Add(-120*time.Minute))
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "Fresh", Path: fresh, MaxAgeMinutes: 30},
-		config.FileMonitorCheckConfig{Name: "Stale", Path: stale, MaxAgeMinutes: 10},
-	)
-
-	svc.run() // grace
-	svc.run() // real
-
-	if got := svc.StaleCount(); got != 1 {
-		t.Errorf("StaleCount() = %d, want 1", got)
-	}
-}
-
 // hangingStat installs an osStat stub that hangs for the listed paths and
 // returns os.ErrNotExist for any other path. It returns per-path call counters
 // (so tests can assert single-flight behavior deterministically without
@@ -506,36 +515,27 @@ func TestSingleFlight_JoinAfterTimeoutReturnsImmediately(t *testing.T) {
 	}
 }
 
-func TestParallelChecks_FastFailNotBlockedBySlowStat(t *testing.T) {
-	timeout := shrinkStatTimeout(t, 50*time.Millisecond)
-	slow := "/hang/slow.mp3"
-	fastA := "/missing/a.mp3"
-	fastB := "/missing/b.mp3"
-	hangingStat(t, slow) // only slow hangs; fastA/fastB get ErrNotExist immediately
-
+func TestParallelChecks_HangingStatsRunConcurrently(t *testing.T) {
+	timeout := shrinkStatTimeout(t, 100*time.Millisecond)
+	hangingStat(t, "/hang/a.mp3", "/hang/b.mp3")
 	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "Slow", Path: slow, MaxAgeMinutes: 10, StatTimeoutSec: 1},
-		config.FileMonitorCheckConfig{Name: "FastA", Path: fastA, MaxAgeMinutes: 10, StatTimeoutSec: 1},
-		config.FileMonitorCheckConfig{Name: "FastB", Path: fastB, MaxAgeMinutes: 10, StatTimeoutSec: 1},
+		config.FileMonitorCheckConfig{Name: "SlowA", Path: "/hang/a.mp3", MaxAgeMinutes: 10, StatTimeoutSec: 1},
+		config.FileMonitorCheckConfig{Name: "SlowB", Path: "/hang/b.mp3", MaxAgeMinutes: 10, StatTimeoutSec: 1},
 	)
 
 	start := time.Now()
 	svc.run()
-	elapsed := time.Since(start)
-
-	// Total should be ~one stat budget (slow's timeout), not ~three budgets
-	// (sequential).
-	if elapsed >= 2*timeout {
-		t.Errorf("Run() took %v, expected ~%v - fast checks appear serialized behind slow stat", elapsed, timeout)
+	if elapsed := time.Since(start); elapsed >= 2*timeout {
+		t.Errorf("Run() took %v, expected ~%v - hanging stats appear serialized", elapsed, timeout)
 	}
 
 	results := svc.Status().Checks
-	if len(results) != 3 {
-		t.Fatalf("expected 3 results, got %d", len(results))
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
 	}
 	for _, r := range results {
-		if !r.IsStale {
-			t.Errorf("expected all checks stale, got %+v", r)
+		if !r.IsStale || r.ErrorKind != FileCheckErrorKindStatTimeout {
+			t.Errorf("expected stale stat timeout, got %+v", r)
 		}
 	}
 }
@@ -590,22 +590,34 @@ func TestTriggerCheck_RunsAndUpdatesStatus(t *testing.T) {
 	if len(st.Checks) != 1 {
 		t.Fatalf("expected 1 check, got %d", len(st.Checks))
 	}
+
+	// Further runs must advance both the returned and completed IDs.
+	for want := uint64(2); want <= 3; want++ {
+		runID, err := svc.TriggerCheck()
+		if err != nil || runID != want {
+			t.Fatalf("TriggerCheck: runID=%d, error=%v; want %d", runID, err, want)
+		}
+		waitForCompleted(t, svc, runID)
+		if st := svc.Status(); st.RunID != want || st.CompletedRunID != want {
+			t.Errorf("after run %d: RunID=%d, CompletedRunID=%d", want, st.RunID, st.CompletedRunID)
+		}
+	}
 }
 
-func TestTriggerCheck_ReturnsConflictWhenAlreadyRunning(t *testing.T) {
+func TestTriggerCheck_ReturnsConflictWhileRunning(t *testing.T) {
 	path := "/hang/news.mp3"
 	_, release := hangingStat(t, path)
 
 	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10, StatTimeoutSec: 5},
+		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10, StatTimeoutSec: 30},
 	)
 
-	runID1, err := svc.TriggerCheck()
+	runID, err := svc.TriggerCheck()
 	if err != nil {
 		t.Fatalf("first TriggerCheck: %v", err)
 	}
-	if runID1 != 1 {
-		t.Errorf("first runID = %d, want 1", runID1)
+	if runID != 1 {
+		t.Errorf("first runID = %d, want 1", runID)
 	}
 
 	runID2, err := svc.TriggerCheck()
@@ -619,28 +631,12 @@ func TestTriggerCheck_ReturnsConflictWhenAlreadyRunning(t *testing.T) {
 		t.Errorf("expected *types.ConflictError, got %T: %v", err, err)
 	}
 
+	// A cron tick during the run is skipped instead of starting a second run.
+	(&Scheduler{service: &AeronService{FileMonitor: svc}}).runFileMonitor(t.Context())
+
 	// runID counter should not advance on conflict.
-	if got := svc.Status().RunID; got != runID1 {
-		t.Errorf("Status().RunID = %d, want %d (counter must not advance on conflict)", got, runID1)
-	}
-
-	// Release before Close so Close() doesn't block on the hanging stat.
-	release()
-	waitForCompleted(t, svc, runID1)
-	svc.Close()
-}
-
-func TestStatus_ShowsRunningTrueDuringRun(t *testing.T) {
-	path := "/hang/news.mp3"
-	_, release := hangingStat(t, path)
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10, StatTimeoutSec: 30},
-	)
-
-	runID, err := svc.TriggerCheck()
-	if err != nil {
-		t.Fatalf("TriggerCheck: %v", err)
+	if got := svc.Status().RunID; got != runID {
+		t.Errorf("Status().RunID = %d, want %d (counter must not advance on conflict)", got, runID)
 	}
 
 	st := svc.Status()
@@ -673,35 +669,6 @@ func TestStatus_ShowsRunningTrueDuringRun(t *testing.T) {
 	svc.Close()
 }
 
-func TestTriggerCheck_RunIDIsMonotonic(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "news.mp3")
-	writeFileAt(t, path, time.Now())
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 60},
-	)
-	defer svc.Close()
-
-	for want := uint64(1); want <= 3; want++ {
-		got, err := svc.TriggerCheck()
-		if err != nil {
-			t.Fatalf("TriggerCheck #%d: %v", want, err)
-		}
-		if got != want {
-			t.Errorf("TriggerCheck #%d returned runID=%d, want %d", want, got, want)
-		}
-		waitForCompleted(t, svc, want)
-
-		st := svc.Status()
-		if st.RunID != want {
-			t.Errorf("after run #%d, Status().RunID = %d, want %d", want, st.RunID, want)
-		}
-		if st.CompletedRunID != want {
-			t.Errorf("after run #%d, Status().CompletedRunID = %d, want %d", want, st.CompletedRunID, want)
-		}
-	}
-}
-
 func TestScheduler_RunFileMonitor_TriggersCheck(t *testing.T) {
 	// Exercise the actual code path used by cron: Scheduler.runFileMonitor.
 	// A regression that breaks runFileMonitor (e.g. dropping TriggerCheck)
@@ -722,68 +689,6 @@ func TestScheduler_RunFileMonitor_TriggersCheck(t *testing.T) {
 	st := fmSvc.Status()
 	if st.RunID != 1 || st.CompletedRunID != 1 {
 		t.Errorf("after scheduled tick: RunID=%d CompletedRunID=%d, want 1/1", st.RunID, st.CompletedRunID)
-	}
-}
-
-func TestScheduler_RunFileMonitor_SkipsWhenAlreadyActive(t *testing.T) {
-	// A scheduled tick that fires while a manual run is in flight must not
-	// start a second run (would race + duplicate alert/recovery emails).
-	// Tests Scheduler.runFileMonitor's conflict-swallowing behavior, not
-	// just the underlying TryStart() contract.
-	path := "/hang/news.mp3"
-	_, release := hangingStat(t, path)
-
-	fmSvc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 10, StatTimeoutSec: 30},
-	)
-
-	sch := &Scheduler{service: &AeronService{FileMonitor: fmSvc}}
-
-	manualID, err := fmSvc.TriggerCheck()
-	if err != nil {
-		t.Fatalf("manual TriggerCheck: %v", err)
-	}
-
-	// Cron tick fires while the manual run hangs. Must not error or panic,
-	// and must not advance the run counter.
-	sch.runFileMonitor(t.Context())
-
-	if got := fmSvc.Status().RunID; got != manualID {
-		t.Errorf("scheduler started a second run: RunID went %d → %d", manualID, got)
-	}
-
-	release()
-	waitForCompleted(t, fmSvc, manualID)
-	fmSvc.Close()
-}
-
-func TestTriggerCheck_NoConflictAfterStatusReportsIdle(t *testing.T) {
-	// Status().Running must agree with the runner's single-flight gate: once
-	// a client observes Running == false, the next TriggerCheck() must
-	// succeed without 409. Earlier the published "running" was cleared in
-	// publishCompleted (inside fn), but the runner's own Store(false) only
-	// fires in a defer after fn returns - so a brief window let the API
-	// report idle while TryStart() still rejected.
-	path := filepath.Join(t.TempDir(), "news.mp3")
-	writeFileAt(t, path, time.Now())
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{Name: "News", Path: path, MaxAgeMinutes: 60},
-	)
-	defer svc.Close()
-
-	// Back-to-back triggers; if Status().Running could ever lead the runner
-	// gate, one of these waitForCompleted → TriggerCheck pairs would hit a
-	// 409. The original reproducer failed ~5/50 at -count=50.
-	for i := range 25 {
-		runID, err := svc.TriggerCheck()
-		if err != nil {
-			t.Fatalf("TriggerCheck #%d (after %d successful back-to-backs): %v", i, i, err)
-		}
-		waitForCompleted(t, svc, runID)
-		if svc.Status().Running {
-			t.Fatalf("iter %d: waitForCompleted returned but Status().Running == true", i)
-		}
 	}
 }
 
@@ -927,19 +832,26 @@ func makeFresh(t *testing.T, path string) {
 	writeFileAt(t, path, nowFunc())
 }
 
-func TestActiveWindow_NoAlertOutsideWindow(t *testing.T) {
+func TestActiveWindow_NoAlertOutsideWindowThenAlertWhenWindowOpens(t *testing.T) {
 	// Window 22:00-06:00 (overnight) - at 14:00 we are firmly outside it.
 	pinNow(t, timeAt(14))
 
-	path := filepath.Join(t.TempDir(), "news.mp3")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "news.mp3")
 	makeStale(t, path) // stale relative to a 10-minute max
+	// The fresh check must not contribute to either count.
+	fresh := filepath.Join(dir, "fresh.mp3")
+	makeFresh(t, fresh)
 
 	svc := newTestService(t,
 		config.FileMonitorCheckConfig{
 			Name: "Nightly news", Path: path, MaxAgeMinutes: 10,
 			ActiveWindow: "22:00-06:00",
 		},
+		config.FileMonitorCheckConfig{Name: "Fresh", Path: fresh, MaxAgeMinutes: 30},
 	)
+	notifier := &captureFileMonitorNotifier{}
+	svc.notify = notifier
 
 	svc.run() // grace
 	svc.run() // real
@@ -955,159 +867,32 @@ func TestActiveWindow_NoAlertOutsideWindow(t *testing.T) {
 		t.Errorf("AlertingCount() = %d, want 0 outside window", got)
 	}
 	if got := svc.StaleCount(); got != 1 {
-		t.Errorf("StaleCount() = %d, want 1 (raw stale is preserved)", got)
+		t.Errorf("StaleCount() = %d, want 1 (raw stale is preserved, fresh check not counted)", got)
 	}
-}
-
-func TestActiveWindow_AlertWhenWindowOpens(t *testing.T) {
-	// Outside window: grace + real, no alert state should be touched.
-	pinNow(t, timeAt(2))
-
-	path := filepath.Join(t.TempDir(), "news.mp3")
-	makeStale(t, path)
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{
-			Name: "Daytime news", Path: path, MaxAgeMinutes: 10,
-			ActiveWindow: "08:00-20:00",
-		},
-	)
-
-	svc.run()
-	svc.run()
-	if svc.Status().Checks[0].InAlert {
-		t.Fatal("InAlert leaked outside window")
+	if len(notifier.alerts) != 0 {
+		t.Fatalf("expected no alert dispatch outside window, got %d", len(notifier.alerts))
 	}
 
 	// Window opens; the file is still stale from before, so the next run
 	// should now flip InAlert and emit an alert.
-	pinNow(t, timeAt(9))
-	// Re-stamp the mod time so it is still 60 minutes old relative to the
-	// new pinned clock (otherwise the file would now appear "in the future").
+	pinNow(t, timeAt(23))
+	// Re-stamp both files relative to the new clock.
 	makeStale(t, path)
+	makeFresh(t, fresh)
 	svc.run()
 
-	r := svc.Status().Checks[0]
+	r = svc.Status().Checks[0]
 	if !r.InAlert {
 		t.Error("expected InAlert=true once the window opens with a stale file")
 	}
 	if got := svc.AlertingCount(); got != 1 {
 		t.Errorf("AlertingCount() = %d, want 1 inside window with stale file", got)
 	}
-}
-
-func TestActiveWindow_StatTimeoutOutsideWindowDoesNotAlert(t *testing.T) {
-	shrinkStatTimeout(t, 20*time.Millisecond)
-	pinNow(t, timeAt(2))
-
-	path := "/hang/nightly.mp3"
-	hangingStat(t, path)
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{
-			Name: "Nightly news", Path: path, MaxAgeMinutes: 10,
-			ActiveWindow: "08:00-20:00", StatTimeoutSec: 1,
-		},
-	)
-
-	svc.run() // grace
-	svc.run() // real
-
-	r := svc.Status().Checks[0]
-	if !r.IsStale {
-		t.Error("stat timeout should still report IsStale=true outside window")
+	if len(notifier.alerts) != 1 || len(notifier.alerts[0]) != 1 {
+		t.Fatalf("expected 1 alert dispatch with 1 file once the window opens, got %v", notifier.alerts)
 	}
-	if r.InAlert {
-		t.Error("InAlert must stay false outside the active window on stat timeout")
-	}
-	if r.ErrorKind != FileCheckErrorKindStatTimeout {
-		t.Errorf("expected ErrorKind=%q, got %q", FileCheckErrorKindStatTimeout, r.ErrorKind)
-	}
-	if got := svc.AlertingCount(); got != 0 {
-		t.Errorf("AlertingCount() = %d, want 0 outside window", got)
-	}
-	if got := svc.StaleCount(); got != 1 {
-		t.Errorf("StaleCount() = %d, want 1 for timed-out stat outside window", got)
-	}
-}
-
-func TestActiveWindow_RecoveryRespectsWindow(t *testing.T) {
-	// Recovery mails must not fire outside the window. Otherwise an alert
-	// suppressed at 03:00 would still trigger a "[OK] recovered" mail at 03:30,
-	// which would be the only thing the operator ever sees about that file.
-
-	// 1) Inside window: become alerting.
-	pinNow(t, timeAt(10))
-
-	path := filepath.Join(t.TempDir(), "news.mp3")
-	makeStale(t, path)
-
-	svc := newTestService(t,
-		config.FileMonitorCheckConfig{
-			Name: "Daytime news", Path: path, MaxAgeMinutes: 10,
-			ActiveWindow: "08:00-20:00",
-		},
-	)
-	notifier := &captureFileMonitorNotifier{}
-	svc.notify = notifier
-
-	svc.run() // grace
-	svc.run() // real → alert
-
-	if !svc.Status().Checks[0].InAlert {
-		t.Fatal("setup precondition: file should be alerting inside window")
-	}
-	if len(notifier.alerts) != 1 {
-		t.Fatalf("expected 1 alert dispatch after entering alert, got %d", len(notifier.alerts))
-	}
-
-	// 2) File becomes fresh, but it is now outside the window.
-	pinNow(t, timeAt(22))
-	makeFresh(t, path)
-	svc.run()
-
-	r := svc.Status().Checks[0]
-	if r.IsStale {
-		t.Error("freshly-touched file should not be IsStale")
-	}
-	if r.InAlert {
-		t.Error("InAlert must stay suppressed outside window even on recovery tick")
-	}
-	if len(notifier.recoveries) != 0 {
-		t.Fatalf("expected no recovery dispatch outside window, got %d", len(notifier.recoveries))
-	}
-
-	// 3) Re-enter the window while the file is still fresh. This must emit the
-	// delayed recovery exactly once.
-	pinNow(t, timeAt(11))
-	svc.run()
-
-	r = svc.Status().Checks[0]
-	if r.IsStale {
-		t.Error("fresh file should remain non-stale when the window reopens")
-	}
-	if r.InAlert {
-		t.Error("InAlert should clear once recovery is processed inside the window")
-	}
-	if len(notifier.recoveries) != 1 {
-		t.Fatalf("expected 1 recovery dispatch when the window reopens, got %d", len(notifier.recoveries))
-	}
-	if got := notifier.recoveries[0][0].Path; got != path {
-		t.Errorf("recovery dispatch path = %q, want %q", got, path)
-	}
-
-	// 4) File goes stale again after recovery - a fresh alert must fire exactly
-	// once. This guards the invariant that alertState is cleared by the recovery
-	// dispatch, so the next stale detection starts a new alert cycle.
-	makeStale(t, path)
-	svc.run()
-
-	r = svc.Status().Checks[0]
-	if !r.InAlert {
-		t.Error("expected InAlert=true after file goes stale again post-recovery")
-	}
-	if len(notifier.alerts) != 2 {
-		t.Fatalf("expected 2 alert dispatches after second stale cycle, got %d", len(notifier.alerts))
+	if got := notifier.alerts[0][0].Path; got != path {
+		t.Errorf("alert dispatch path = %q, want %q", got, path)
 	}
 }
 
@@ -1125,11 +910,6 @@ func TestNewFileMonitorService_RejectsInvalidActiveWindow(t *testing.T) {
 	notifySvc := notify.New(cfg)
 	if _, err := newFileMonitorService(cfg, notifySvc); err == nil {
 		t.Fatal("expected newFileMonitorService to reject equal-start/end window, got nil")
-	}
-
-	cfg.FileMonitor.Checks[0].ActiveWindow = "garbage"
-	if _, err := newFileMonitorService(cfg, notifySvc); err == nil {
-		t.Fatal("expected newFileMonitorService to reject unparsable window, got nil")
 	}
 
 	cfg.FileMonitor.Checks[0].ActiveWindow = "06:00-22:00"

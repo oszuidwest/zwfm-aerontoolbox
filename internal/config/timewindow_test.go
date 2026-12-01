@@ -123,85 +123,69 @@ func TestParseTimeWindow_Weekdays(t *testing.T) {
 }
 
 func TestFileMonitorValidation_ActiveWindow(t *testing.T) {
-	cfg := minimalConfig()
-	cfg.FileMonitor.Enabled = true
-	cfg.FileMonitor.Checks = []FileMonitorCheckConfig{
-		{Path: "/data/news.mp3", MaxAgeMinutes: 30, ActiveWindow: "06:00-22:00"},
+	checks := []FileMonitorCheckConfig{
+		{Path: "/data/news.mp3", MaxAgeMinutes: 30},
+		{Path: "/data/weather.mp3", MaxAgeMinutes: 60},
 	}
-	if err := validate(cfg); err != nil {
-		t.Errorf("valid window rejected: %v", err)
+	tests := []struct {
+		name    string
+		enabled bool
+		windows []string // ActiveWindow per check, in checks order
+		// wantMsgs must all appear in the error; nil means validation passes.
+		wantMsgs []string
+	}{
+		{name: "valid window", enabled: true, windows: []string{"06:00-22:00"}},
+		{name: "empty window is always active", enabled: true, windows: []string{""}},
+		// Specific reasons must survive into the user-facing message rather than
+		// being collapsed to a generic "must be HH:MM-HH:MM". Without the verbatim
+		// parser error, an operator hitting the equal-start/end case has no way
+		// to tell what changed about the format and what to do about it.
+		{name: "equal start and end", enabled: true, windows: []string{"12:00-12:00"}, wantMsgs: []string{"start and end are equal"}},
+		{name: "hour out of range", enabled: true, windows: []string{"24:00-06:00"}, wantMsgs: []string{"out of range"}},
+		{name: "garbage", enabled: true, windows: []string{"garbage"}, wantMsgs: []string{"expected [days ]HH:MM-HH:MM"}},
+		// Multiple bad windows must produce distinct, indexed error labels -
+		// otherwise an operator with two typos sees the same "active_window"
+		// key twice and cannot tell which checks[] entry needs editing. The
+		// label is the only way to locate the bad row when the parser message
+		// alone (e.g. "out of range") is shared between checks.
+		{
+			name:     "two bad windows carry their index",
+			enabled:  true,
+			windows:  []string{"12:00-12:00", "24:00-06:00"},
+			wantMsgs: []string{"checks[0].active_window", "checks[1].active_window"},
+		},
+		// Operators must see window-format errors during config load even with
+		// the monitor turned off, otherwise enabling it later would fail with
+		// confusing context.
+		{name: "checked even when disabled", enabled: false, windows: []string{"12:00-12:00"}, wantMsgs: []string{"start and end are equal"}},
 	}
 
-	// Specific reasons must survive into the user-facing message rather than
-	// being collapsed to a generic "must be HH:MM-HH:MM". Without the verbatim
-	// parser error, an operator hitting the equal-start/end case has no way
-	// to tell what changed about the format and what to do about it.
-	cases := []struct {
-		input   string
-		wantMsg string
-	}{
-		{"12:00-12:00", "start and end are equal"},
-		{"24:00-06:00", "out of range"},
-		{"garbage", "expected [days ]HH:MM-HH:MM"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.input, func(t *testing.T) {
-			cfg.FileMonitor.Checks[0].ActiveWindow = tc.input
-			err := validate(cfg)
-			if err == nil {
-				t.Fatalf("expected validation error for %q", tc.input)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := minimalConfig()
+			cfg.FileMonitor.Enabled = tt.enabled
+			cfg.FileMonitor.Checks = nil
+			for i, w := range tt.windows {
+				c := checks[i]
+				c.ActiveWindow = w
+				cfg.FileMonitor.Checks = append(cfg.FileMonitor.Checks, c)
 			}
-			if !strings.Contains(err.Error(), tc.wantMsg) {
-				t.Errorf("error %q missing %q (parser reason was discarded)", err.Error(), tc.wantMsg)
+
+			err := validate(cfg)
+			if tt.wantMsgs == nil {
+				if err != nil {
+					t.Fatalf("validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validate() error = nil, want message containing %q", tt.wantMsgs)
+			}
+			for _, want := range tt.wantMsgs {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q missing %q", err.Error(), want)
+				}
 			}
 		})
-	}
-
-	cfg.FileMonitor.Checks[0].ActiveWindow = ""
-	if err := validate(cfg); err != nil {
-		t.Errorf("empty (always-active) window should pass validation, got: %v", err)
-	}
-}
-
-func TestFileMonitorValidation_ActiveWindow_IncludesIndex(t *testing.T) {
-	// Multiple bad windows must produce distinct, indexed error labels -
-	// otherwise an operator with two typos sees the same "active_window"
-	// key twice and cannot tell which checks[] entry needs editing. The
-	// label is the only way to locate the bad row when the parser message
-	// alone (e.g. "out of range") is shared between checks.
-	cfg := minimalConfig()
-	cfg.FileMonitor.Enabled = true
-	cfg.FileMonitor.Checks = []FileMonitorCheckConfig{
-		{Path: "/data/news.mp3", MaxAgeMinutes: 30, ActiveWindow: "12:00-12:00"},
-		{Path: "/data/weather.mp3", MaxAgeMinutes: 60, ActiveWindow: "24:00-06:00"},
-	}
-	err := validate(cfg)
-	if err == nil {
-		t.Fatal("expected validation error for two bad windows")
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "checks[0].active_window") {
-		t.Errorf("error %q missing checks[0].active_window label", msg)
-	}
-	if !strings.Contains(msg, "checks[1].active_window") {
-		t.Errorf("error %q missing checks[1].active_window label", msg)
-	}
-}
-
-func TestFileMonitorValidation_ActiveWindow_EvenWhenDisabled(t *testing.T) {
-	// Operators must see window-format errors during config load even with
-	// the monitor turned off, otherwise enabling it later would fail with
-	// confusing context.
-	cfg := minimalConfig()
-	cfg.FileMonitor.Enabled = false
-	cfg.FileMonitor.Checks = []FileMonitorCheckConfig{
-		{Path: "/data/news.mp3", MaxAgeMinutes: 30, ActiveWindow: "12:00-12:00"},
-	}
-	err := validate(cfg)
-	if err == nil {
-		t.Fatal("expected validation error even when file_monitor is disabled")
-	}
-	if !strings.Contains(err.Error(), "start and end are equal") {
-		t.Errorf("error %q missing parser reason", err.Error())
 	}
 }

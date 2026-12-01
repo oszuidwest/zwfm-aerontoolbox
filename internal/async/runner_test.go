@@ -1,7 +1,6 @@
 package async
 
 import (
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -120,12 +119,16 @@ func TestTryGoBackground_ReturnsFalseAfterClose(t *testing.T) {
 	r := New()
 	r.Close()
 
-	var called atomic.Bool
-	if r.TryGoBackground(func() { called.Store(true) }) {
+	ran := make(chan struct{})
+	if r.TryGoBackground(func() { close(ran) }) {
 		t.Fatal("TryGoBackground should return false after Close")
 	}
-	if called.Load() {
+	// Wait a while instead of checking once, so a goroutine that is still
+	// spawned (or runs fn after a delay) after returning false is caught.
+	select {
+	case <-ran:
 		t.Fatal("TryGoBackground should not have run fn after Close")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

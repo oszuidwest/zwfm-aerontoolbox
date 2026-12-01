@@ -42,7 +42,7 @@ func TestBuildMediaCheckQuery(t *testing.T) {
 			name:         "defaults to today with voicetrack exclusion",
 			opts:         MediaCheckOptions{},
 			wantContains: []string{"CURRENT_DATE", "t.userid IS NULL OR t.userid <>"},
-			wantParams:   []any{types.VoicetrackUserID},
+			wantParams:   []any{"021F097E-B504-49BB-9B89-16B64D2E8422"},
 		},
 		{
 			name:         "explicit date is bound",
