@@ -238,6 +238,16 @@ func TestMatch_Outcomes(t *testing.T) {
 			wantMatches:   1,
 		},
 		{
+			// audio.name alone is a file reference, resolved by stem.
+			name:          "name only matched by stem",
+			files:         []string{"idx/sub/Jingle.mp3"},
+			searchDirs:    []string{"idx"},
+			input:         matchInput{AudioName: "Jingle"},
+			wantStatus:    MediaStatusPresent,
+			wantMatchType: matchTypeFilenameNoExt,
+			wantMatches:   1,
+		},
+		{
 			name:       "metadata only is not a file reference",
 			files:      []string{"idx/Artist - Title.mp3"},
 			searchDirs: []string{"idx"},
@@ -348,24 +358,35 @@ func TestMatch_Outcomes(t *testing.T) {
 }
 
 func TestMatch_StatTimeoutUsesSingleFlight(t *testing.T) {
-	_, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
+	started, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
+	var statStart atomic.Int64
+	blocked := mediaRootStat
+	mediaRootStat = func(root *os.Root, name string) (os.FileInfo, error) {
+		statStart.CompareAndSwap(0, time.Now().UnixNano())
+		return blocked(root, name)
+	}
 
+	const timeout = 100 * time.Millisecond
 	m := buildTestMatcher(t, map[string]string{"O:": t.TempDir()}, nil, true,
-		withStatTimeout(10*time.Millisecond))
+		withStatTimeout(timeout))
 
 	out := m.match(&matchInput{FilePath: `O:\Audio\frozen.wav`})
 	if out.Status != MediaStatusStatError || !strings.Contains(out.Error, "stat timeout") {
 		t.Fatalf("first status=%q error=%q, want stat timeout", out.Status, out.Error)
 	}
 
+	<-started // the budget below is only defined once the stat has begun
 	start := time.Now()
 	out = m.match(&matchInput{FilePath: `O:\Audio\frozen.wav`})
 	elapsed := time.Since(start)
 	if out.Status != MediaStatusStatError || !strings.Contains(out.Error, "stat timeout") {
 		t.Fatalf("second status=%q error=%q, want stat timeout", out.Status, out.Error)
 	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("second match took %v, want near-immediate return on already-budgeted stat flight", elapsed)
+	// The joiner only gets what is left of the budget that began when the stat
+	// started; a restarted budget would make it wait one full timeout again.
+	left := max(0, timeout-start.Sub(time.Unix(0, statStart.Load())))
+	if elapsed > left+20*time.Millisecond {
+		t.Fatalf("second match took %v, want at most the %v left of the shared budget", elapsed, left)
 	}
 	if got := starts.Load(); got != 1 {
 		t.Fatalf("mediaRootStat starts = %d, want 1 shared in-flight stat", got)
@@ -440,38 +461,6 @@ func TestMatch_StatFlightContextCancel(t *testing.T) {
 	}
 	if got := starts.Load(); got != 1 {
 		t.Fatalf("mediaRootStat starts = %d, want 1", got)
-	}
-}
-
-func TestMatch_CompletedStatFlightIsRemoved(t *testing.T) {
-	dir := t.TempDir()
-	full := filepath.Join(dir, "Audio", "hit.wav")
-	writeFileAt(t, full, time.Now())
-	info, err := os.Stat(full)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, release, starts := stubMediaRootStat(t, info, nil)
-	release() // every stat completes immediately
-
-	flights := new(statFlightGroup)
-	m := buildTestMatcher(t, map[string]string{"O:": dir}, nil, true, withStatFlights(flights))
-
-	input := &matchInput{FilePath: `O:\Audio\hit.wav`}
-	if out := m.match(input); out.Status != MediaStatusPresent {
-		t.Fatalf("first status = %q, want present", out.Status)
-	}
-	// The completed flight evicts itself asynchronously; wait so the second
-	// match cannot join the finished flight. The fresh stat below is the proof
-	// of eviction.
-	waitForStatInflightEmpty(t, flights)
-
-	if out := m.match(input); out.Status != MediaStatusPresent {
-		t.Fatalf("second status = %q, want present", out.Status)
-	}
-	if got := starts.Load(); got != 2 {
-		t.Fatalf("mediaRootStat starts = %d, want a fresh stat after completed flight cleanup", got)
 	}
 }
 

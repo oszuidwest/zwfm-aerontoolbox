@@ -1149,18 +1149,14 @@ jobs:
       - name: "Backup: Path traversal blocked"
         if: matrix.suite == 'backup'
         run: |
-          echo "DELETE /api/db/backups/../../../etc/passwd (path traversal poging)"
-          RESPONSE=$(curl -s -X DELETE \
+          # Encoded slashes keep traversal in one router parameter.
+          FILENAME='%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd'
+          HTTP_CODE=$(curl -s -o /tmp/traversal_response.json -w '%{http_code}' -X DELETE \
             -H "X-API-Key: ${{ env.API_KEY }}" \
-            -H "X-Confirm-Delete: ../../../etc/passwd" \
-            "http://localhost:${{ env.API_PORT }}/api/db/backups/../../../etc/passwd")
-          SUCCESS=$(echo "$RESPONSE" | jq -r '.success')
-          if [ "$SUCCESS" = "false" ]; then
-            echo "Correct: path traversal wordt geblokkeerd"
-          else
-            echo "::error::Path traversal zou geblokkeerd moeten worden!"
-            exit 1
-          fi
+            -H "X-Confirm-Delete: $FILENAME" \
+            "http://localhost:${{ env.API_PORT }}/api/db/backups/$FILENAME")
+          test "$HTTP_CODE" = 400
+          jq -e '.error == "filename: invalid filename"' /tmp/traversal_response.json
 
       # ==================== SYSTEM VALIDATION TESTS ====================
       - name: "System-Validation: Startup fails without pg_dump"

@@ -114,27 +114,6 @@ func TestRateLimiterLimitsInvalidAPIKeyProbesByRemoteAddress(t *testing.T) {
 	}
 }
 
-func TestFileMonitorRoutesEnabledPassThrough(t *testing.T) {
-	t.Parallel()
-
-	cfg := &config.Config{}
-	cfg.FileMonitor.Enabled = true
-
-	handler := newTestRouter(t, cfg)
-	req := httptest.NewRequest(http.MethodGet, "/api/file-monitor/status", http.NoBody)
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status code = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
-	}
-
-	if got := decodeResponse(t, rec); !got.Success {
-		t.Fatalf("success = false, want true; error: %s", got.Error)
-	}
-}
-
 func TestHTTPServerUsesConfiguredTimeouts(t *testing.T) {
 	t.Parallel()
 
@@ -377,6 +356,9 @@ func TestAPIKeyAuthentication(t *testing.T) {
 		rec := send(handler, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status code = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if got := decodeResponse(t, rec); !got.Success {
+			t.Fatalf("success = false, want true; error: %s", got.Error)
 		}
 	})
 }

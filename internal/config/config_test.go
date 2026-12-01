@@ -118,38 +118,11 @@ func TestFileMonitorValidation(t *testing.T) {
 	}
 }
 
-func TestGetterDefaults(t *testing.T) {
-	api := &APIConfig{}
-	tests := []struct {
-		name string
-		got  any
-		want any
-	}{
-		{"GetRequestTimeout", api.GetRequestTimeout(), 30 * time.Second},
-		{"GetUploadReadTimeout", api.GetUploadReadTimeout(), 180 * time.Second},
-		{"GetReadTimeout", api.GetReadTimeout(), 30 * time.Second},
-		{"GetWriteTimeout", api.GetWriteTimeout(), 60 * time.Second},
-		{"GetIdleTimeout", api.GetIdleTimeout(), 120 * time.Second},
-		{"GetMaxUploadBodyBytes", api.GetMaxUploadBodyBytes(), int64(70 * 1024 * 1024)},
-		{"GetRateLimitRequests", api.GetRateLimitRequests(), 120},
-		{"GetRateLimitWindow", api.GetRateLimitWindow(), 60 * time.Second},
-		{"GetMaxPixels", (&ImageConfig{}).GetMaxPixels(), int64(25_000_000)},
-		{"Interval zero", (&FileMonitorConfig{}).Interval(), 60 * time.Second},
-		{"Interval negative", (&FileMonitorConfig{IntervalSeconds: -5}).Interval(), 60 * time.Second},
-		{"StatTimeout zero", (&FileMonitorCheckConfig{}).StatTimeout(), 5 * time.Second},
-		{"StatTimeout negative", (&FileMonitorCheckConfig{StatTimeoutSec: -1}).StatTimeout(), 5 * time.Second},
-		{"StatTimeout configured", (&FileMonitorCheckConfig{StatTimeoutSec: 12}).StatTimeout(), 12 * time.Second},
-	}
-
-	for _, tt := range tests {
-		if tt.got != tt.want {
-			t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
-		}
-	}
-}
-
-func TestGettersRespectConfiguredValues(t *testing.T) {
-	api := &APIConfig{
+// TestGetters checks the getters below both unset (default) and configured, so a
+// getter that ignores its field or loses its fallback fails one of the rows.
+func TestGetters(t *testing.T) {
+	unset := &APIConfig{}
+	configured := &APIConfig{
 		RequestTimeoutSeconds:    11,
 		UploadReadTimeoutSeconds: 12,
 		ReadTimeoutSeconds:       13,
@@ -164,22 +137,38 @@ func TestGettersRespectConfiguredValues(t *testing.T) {
 		got  any
 		want any
 	}{
-		{"GetRequestTimeout", api.GetRequestTimeout(), 11 * time.Second},
-		{"GetUploadReadTimeout", api.GetUploadReadTimeout(), 12 * time.Second},
-		{"GetReadTimeout", api.GetReadTimeout(), 13 * time.Second},
-		{"GetWriteTimeout", api.GetWriteTimeout(), 14 * time.Second},
-		{"GetIdleTimeout", api.GetIdleTimeout(), 15 * time.Second},
-		{"GetMaxUploadBodyBytes", api.GetMaxUploadBodyBytes(), int64(16)},
-		{"GetRateLimitRequests", api.GetRateLimitRequests(), 10},
-		{"GetRateLimitWindow", api.GetRateLimitWindow(), 5 * time.Second},
-		{"GetMaxPixels", (&ImageConfig{MaxPixels: 123}).GetMaxPixels(), int64(123)},
-		{"Interval", (&FileMonitorConfig{IntervalSeconds: 90}).Interval(), 90 * time.Second},
+		{"GetRequestTimeout default", unset.GetRequestTimeout(), 30 * time.Second},
+		{"GetRequestTimeout configured", configured.GetRequestTimeout(), 11 * time.Second},
+		{"GetUploadReadTimeout default", unset.GetUploadReadTimeout(), 180 * time.Second},
+		{"GetUploadReadTimeout configured", configured.GetUploadReadTimeout(), 12 * time.Second},
+		{"GetReadTimeout default", unset.GetReadTimeout(), 30 * time.Second},
+		{"GetReadTimeout configured", configured.GetReadTimeout(), 13 * time.Second},
+		{"GetWriteTimeout default", unset.GetWriteTimeout(), 60 * time.Second},
+		{"GetWriteTimeout configured", configured.GetWriteTimeout(), 14 * time.Second},
+		{"GetIdleTimeout default", unset.GetIdleTimeout(), 120 * time.Second},
+		{"GetIdleTimeout configured", configured.GetIdleTimeout(), 15 * time.Second},
+		{"GetMaxUploadBodyBytes default", unset.GetMaxUploadBodyBytes(), int64(70 * 1024 * 1024)},
+		{"GetMaxUploadBodyBytes configured", configured.GetMaxUploadBodyBytes(), int64(16)},
+		{"GetRateLimitRequests default", unset.GetRateLimitRequests(), 120},
+		{"GetRateLimitRequests configured", configured.GetRateLimitRequests(), 10},
+		{"GetRateLimitWindow default", unset.GetRateLimitWindow(), 60 * time.Second},
+		{"GetRateLimitWindow configured", configured.GetRateLimitWindow(), 5 * time.Second},
+		{"GetMaxPixels default", (&ImageConfig{}).GetMaxPixels(), int64(25_000_000)},
+		{"GetMaxPixels configured", (&ImageConfig{MaxPixels: 123}).GetMaxPixels(), int64(123)},
+		{"Interval zero", (&FileMonitorConfig{}).Interval(), 60 * time.Second},
+		{"Interval negative", (&FileMonitorConfig{IntervalSeconds: -5}).Interval(), 60 * time.Second},
+		{"Interval configured", (&FileMonitorConfig{IntervalSeconds: 90}).Interval(), 90 * time.Second},
+		{"StatTimeout zero", (&FileMonitorCheckConfig{}).StatTimeout(), 5 * time.Second},
+		{"StatTimeout negative", (&FileMonitorCheckConfig{StatTimeoutSec: -1}).StatTimeout(), 5 * time.Second},
+		{"StatTimeout configured", (&FileMonitorCheckConfig{StatTimeoutSec: 12}).StatTimeout(), 12 * time.Second},
 	}
 
 	for _, tt := range tests {
-		if tt.got != tt.want {
-			t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got != tt.want {
+				t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
+			}
+		})
 	}
 }
 
@@ -191,7 +180,6 @@ func TestAPIAuthenticationValidation(t *testing.T) {
 		wantErrContains string
 	}{
 		{name: "disabled without keys", enabled: false},
-		{name: "enabled with key", enabled: true, keys: []string{"test-api-key-12345"}},
 		{name: "enabled with minimum-length key", enabled: true, keys: []string{"0123456789abcdef"}},
 		{
 			name:            "enabled with nil keys",
@@ -278,54 +266,14 @@ func TestAPIConfigValidationRejectsNegativeValues(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
-		{
-			name: "negative request timeout",
-			mutate: func(cfg *Config) {
-				cfg.API.RequestTimeoutSeconds = -1
-			},
-		},
-		{
-			name: "negative upload read timeout",
-			mutate: func(cfg *Config) {
-				cfg.API.UploadReadTimeoutSeconds = -1
-			},
-		},
-		{
-			name: "negative read timeout",
-			mutate: func(cfg *Config) {
-				cfg.API.ReadTimeoutSeconds = -1
-			},
-		},
-		{
-			name: "negative write timeout",
-			mutate: func(cfg *Config) {
-				cfg.API.WriteTimeoutSeconds = -1
-			},
-		},
-		{
-			name: "negative idle timeout",
-			mutate: func(cfg *Config) {
-				cfg.API.IdleTimeoutSeconds = -1
-			},
-		},
-		{
-			name: "negative max upload body bytes",
-			mutate: func(cfg *Config) {
-				cfg.API.MaxUploadBodyBytes = -1
-			},
-		},
-		{
-			name: "negative rate limit requests",
-			mutate: func(cfg *Config) {
-				cfg.API.RateLimitRequests = -1
-			},
-		},
-		{
-			name: "negative rate limit window",
-			mutate: func(cfg *Config) {
-				cfg.API.RateLimitWindowSeconds = -1
-			},
-		},
+		{"negative request timeout", func(cfg *Config) { cfg.API.RequestTimeoutSeconds = -1 }},
+		{"negative upload read timeout", func(cfg *Config) { cfg.API.UploadReadTimeoutSeconds = -1 }},
+		{"negative read timeout", func(cfg *Config) { cfg.API.ReadTimeoutSeconds = -1 }},
+		{"negative write timeout", func(cfg *Config) { cfg.API.WriteTimeoutSeconds = -1 }},
+		{"negative idle timeout", func(cfg *Config) { cfg.API.IdleTimeoutSeconds = -1 }},
+		{"negative max upload body bytes", func(cfg *Config) { cfg.API.MaxUploadBodyBytes = -1 }},
+		{"negative rate limit requests", func(cfg *Config) { cfg.API.RateLimitRequests = -1 }},
+		{"negative rate limit window", func(cfg *Config) { cfg.API.RateLimitWindowSeconds = -1 }},
 	}
 
 	for _, tt := range tests {

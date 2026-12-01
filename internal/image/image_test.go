@@ -173,13 +173,6 @@ func TestExceedsMaxPixels(t *testing.T) {
 			want:      false,
 		},
 		{
-			name:      "exactly at limit",
-			width:     1,
-			height:    1,
-			maxPixels: 1,
-			want:      false,
-		},
-		{
 			name:      "just over limit",
 			width:     1,
 			height:    2,

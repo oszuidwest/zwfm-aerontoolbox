@@ -6,20 +6,15 @@ import (
 	"testing"
 )
 
-func TestBuildPlaylistQueryRequiresBlockID(t *testing.T) {
-	_, _, err := BuildPlaylistQuery("aeron", &PlaylistOptions{})
-	if err == nil {
-		t.Fatal("expected validation error without block id")
-	}
-}
-
-func TestBuildPlaylistQueryFiltersSortAndPagination(t *testing.T) {
+func TestBuildPlaylistQuery(t *testing.T) {
 	// The image predicates carry the "AND " prefix on purpose: the SELECT list
 	// always contains "t.picture IS NOT NULL" / "a.picture IS NOT NULL" inside
 	// the has_*_image CASE expressions, so only the WHERE occurrence counts.
 	tests := []struct {
 		name            string
+		schema          string // "aeron" when empty
 		opts            *PlaylistOptions
+		wantErr         bool
 		wantContains    []string
 		wantNotContains []string
 		wantParams      []any
@@ -71,11 +66,36 @@ func TestBuildPlaylistQueryFiltersSortAndPagination(t *testing.T) {
 			wantNotContains: []string{"AND t.picture IS NULL", "AND a.picture IS NOT NULL", " OFFSET "},
 			wantParams:      []any{"block-1", 25},
 		},
+		{
+			name:         "sort by duration",
+			opts:         &PlaylistOptions{BlockID: "block-1", SortBy: "duration"},
+			wantContains: []string{"ORDER BY COALESCE(t.knownlength, 0)"},
+			wantParams:   []any{"block-1"},
+		},
+		{
+			name:            "sort by is allow-listed and falls back to start time",
+			opts:            &PlaylistOptions{BlockID: "block-1", SortBy: "artist; DROP TABLE track", SortDesc: true},
+			wantContains:    []string{"ORDER BY pi.startdatetime DESC"},
+			wantNotContains: []string{"DROP"},
+			wantParams:      []any{"block-1"},
+		},
+		{name: "missing block id", opts: &PlaylistOptions{}, wantErr: true},
+		{name: "invalid schema", schema: "bad schema", opts: &PlaylistOptions{BlockID: "block-1"}, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			query, params, err := BuildPlaylistQuery("aeron", tt.opts)
+			schema := tt.schema
+			if schema == "" {
+				schema = "aeron"
+			}
+			query, params, err := BuildPlaylistQuery(schema, tt.opts)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("BuildPlaylistQuery error = nil, want error; query: %s", query)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("BuildPlaylistQuery: %v", err)
 			}
@@ -94,42 +114,5 @@ func TestBuildPlaylistQueryFiltersSortAndPagination(t *testing.T) {
 				t.Errorf("params = %v, want %v", params, tt.wantParams)
 			}
 		})
-	}
-}
-
-func TestBuildPlaylistQueryRejectsInvalidSchema(t *testing.T) {
-	_, _, err := BuildPlaylistQuery("bad schema", &PlaylistOptions{BlockID: "block-1"})
-	if err == nil {
-		t.Fatal("expected invalid schema error")
-	}
-}
-
-func TestBuildPlaylistQuerySortByDuration(t *testing.T) {
-	query, _, err := BuildPlaylistQuery("aeron", &PlaylistOptions{
-		BlockID: "block-1",
-		SortBy:  "duration",
-	})
-	if err != nil {
-		t.Fatalf("BuildPlaylistQuery: %v", err)
-	}
-	if !strings.Contains(query, "ORDER BY COALESCE(t.knownlength, 0)") {
-		t.Fatalf("query = %s, want duration sort", query)
-	}
-}
-
-func TestBuildPlaylistQuerySortByIsAllowListed(t *testing.T) {
-	query, _, err := BuildPlaylistQuery("aeron", &PlaylistOptions{
-		BlockID:  "block-1",
-		SortBy:   "artist; DROP TABLE track",
-		SortDesc: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildPlaylistQuery: %v", err)
-	}
-	if strings.Contains(query, "DROP") {
-		t.Fatalf("query contains untrusted sort input: %s", query)
-	}
-	if !strings.Contains(query, "ORDER BY pi.startdatetime DESC") {
-		t.Fatalf("query = %s, want start time fallback sort", query)
 	}
 }
