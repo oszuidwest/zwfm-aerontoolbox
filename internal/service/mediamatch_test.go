@@ -358,7 +358,7 @@ func TestMatch_Outcomes(t *testing.T) {
 }
 
 func TestMatch_StatTimeoutUsesSingleFlight(t *testing.T) {
-	_, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
+	started, _, starts := stubMediaRootStat(t, nil, os.ErrNotExist)
 	var statStart atomic.Int64
 	blocked := mediaRootStat
 	mediaRootStat = func(root *os.Root, name string) (os.FileInfo, error) {
@@ -375,6 +375,7 @@ func TestMatch_StatTimeoutUsesSingleFlight(t *testing.T) {
 		t.Fatalf("first status=%q error=%q, want stat timeout", out.Status, out.Error)
 	}
 
+	<-started // the budget below is only defined once the stat has begun
 	start := time.Now()
 	out = m.match(&matchInput{FilePath: `O:\Audio\frozen.wav`})
 	elapsed := time.Since(start)
