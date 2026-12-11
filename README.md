@@ -37,7 +37,7 @@ Geplande taken gebruiken de tijdzone uit `TZ`; de compose-voorbeeldconfiguratie 
 ### Andere installatiemethoden
 
 - Download een Linux- of macOS-binary via [GitHub Releases](https://github.com/oszuidwest/zwfm-aerontoolbox/releases).
-- Zelf bouwen vereist Go 1.27.4 of nieuwer:
+- Zelf bouwen vereist Go 1.27.5 of nieuwer:
 
 ```bash
 git clone https://github.com/oszuidwest/zwfm-aerontoolbox.git
